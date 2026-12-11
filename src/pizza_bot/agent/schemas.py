@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class DeliveryAddress:
@@ -15,3 +15,5 @@ class CustomerContext:
     mobile_e164: str
     delivery_address: DeliveryAddress | None = None
     outlet_id: str = ""
+    customer_name: str | None = None
+    card_number: str | None = field(default=None, repr=False, compare=False)

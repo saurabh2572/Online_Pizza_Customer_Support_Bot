@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from deepagents import SubAgent
+from langchain.agents.middleware import HumanInTheLoopMiddleware, PIIMiddleware, ToolRetryMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from ..tools.cart import get_cart, update_cart
@@ -40,7 +43,15 @@ def build_subagents(model: str | BaseChatModel) -> list[SubAgent]:
                 remember_preference,
             ],
             "model": model,
-            "middleware": [ordering_dynamic_prompt],
+            "middleware": [
+                ordering_dynamic_prompt,
+                ToolRetryMiddleware(
+                    tools=["update_cart"],
+                    max_retries=2,
+                    retry_on=(sqlite3.OperationalError,),
+                    on_failure=lambda _exc: "Cart is temporarily unavailable. Please try again.",
+                ),
+            ],
             "interrupt_on": {
                 "remember_preference": {"allowed_decisions": ["approve", "reject"]},
             },
@@ -56,10 +67,14 @@ def build_subagents(model: str | BaseChatModel) -> list[SubAgent]:
             "system_prompt": PAYMENT_PROMPT,
             "tools": [get_cart, create_checkout, get_past_orders, track_order],
             "model": model,
-            "middleware": [payment_dynamic_prompt],
-            "interrupt_on": {
-                "create_checkout": {"allowed_decisions": ["approve", "reject"]},
-            },
+            "middleware": [
+                payment_dynamic_prompt,
+                PIIMiddleware("credit_card", strategy="mask", apply_to_input=True,
+                              apply_to_output=True, apply_to_tool_results=True),
+                HumanInTheLoopMiddleware(interrupt_on={
+                    "create_checkout": {"allowed_decisions": ["approve", "reject"]},
+                }),
+            ],
         },
         {
             "name": "feedback-agent",

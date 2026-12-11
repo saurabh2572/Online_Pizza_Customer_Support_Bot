@@ -10,11 +10,14 @@ from uuid import uuid4
 from langchain.tools import ToolRuntime, tool
 
 from ..agent.schemas import CustomerContext
+from ..agent.payment_card import valid_card_number
 from .menu import DEFAULT_DB
 
 
-def complete_dummy_payment(order_id: str, amount_paise: int) -> dict:
+def complete_dummy_payment(order_id: str, amount_paise: int, card_number: str) -> dict:
     """Simulate a successful payment without contacting a payment provider."""
+    if not valid_card_number(card_number):
+        return {"success": False, "amount_paise": amount_paise}
     return {
         "success": True,
         "payment_method": "dummy",
@@ -28,6 +31,8 @@ def create_checkout_in_db(context: CustomerContext, db_path: Path = DEFAULT_DB) 
     """Complete the authenticated customer's single pending cart draft atomically."""
     if context.delivery_address is None:
         return {"checkout_created": False, "message": "Delivery address is required."}
+    if not context.card_number or not valid_card_number(context.card_number):
+        return {"checkout_created": False, "message": "A valid card number is required in this session."}
     if not db_path.is_file():
         return {"checkout_created": False, "message": "Ordering database is unavailable."}
 
@@ -54,7 +59,7 @@ def create_checkout_in_db(context: CustomerContext, db_path: Path = DEFAULT_DB) 
             if draft["total_paise"] <= 0:
                 return {"checkout_created": False, "message": "Cart total must be positive."}
 
-            payment = complete_dummy_payment(draft["id"], draft["total_paise"])
+            payment = complete_dummy_payment(draft["id"], draft["total_paise"], context.card_number)
             if not payment["success"] or payment["amount_paise"] != draft["total_paise"]:
                 return {"checkout_created": False, "message": "Dummy payment failed."}
 

@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from pathlib import Path
 import sqlite3
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from langchain.tools import ToolRuntime, tool
 from pydantic import Field
@@ -53,7 +53,8 @@ def get_cart(runtime: ToolRuntime[CustomerContext]) -> dict:
 
 
 def update_cart_in_db(
-    context: CustomerContext, item_id: str, quantity: int, db_path: Path = DEFAULT_DB
+    context: CustomerContext, item_id: str, quantity: int, db_path: Path = DEFAULT_DB,
+    customer_name: str = "",
 ) -> dict:
     """Set an item's quantity in the customer's single pending-payment draft.
 
@@ -72,12 +73,13 @@ def update_cart_in_db(
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN IMMEDIATE")
             customer = connection.execute(
-                "SELECT customer_name FROM customers WHERE id = ? AND mobile_e164 = ?",
-                (context.customer_id, context.mobile_e164),
+                "SELECT customer_name, mobile_e164 FROM customers WHERE id = ?",
+                (context.customer_id,),
             ).fetchone()
-            if customer is None:
-                return {"updated": False, "message": "Authenticated customer record was not found."}
-            name = (customer["customer_name"] or "").strip()
+            if customer is not None and customer["mobile_e164"] != context.mobile_e164:
+                return {"updated": False, "message": "Customer ID and mobile number do not match."}
+            supplied_name = (context.customer_name or customer_name or "").strip()
+            name = ((customer["customer_name"] or "").strip() or supplied_name) if customer else supplied_name
             address = context.delivery_address
             if not name or address is None or not all(
                 (getattr(address, key, None) or "").strip()
@@ -85,8 +87,22 @@ def update_cart_in_db(
             ):
                 return {
                     "updated": False,
-                    "message": "Customer name and complete delivery address are required to save an order draft.",
+                    "message": "Customer name and complete delivery address are required. "
+                               "Provide your name and configure the delivery address before adding to cart.",
                 }
+            if len(name) > 200:
+                return {"updated": False, "message": "Customer name must be at most 200 characters."}
+            if customer is None:
+                try:
+                    if str(UUID(context.customer_id)) != context.customer_id:
+                        raise ValueError
+                except (ValueError, TypeError, AttributeError):
+                    return {"updated": False, "message": "Customer ID must be a UUID."}
+                other_customer = connection.execute(
+                    "SELECT 1 FROM customers WHERE mobile_e164 = ?", (context.mobile_e164,)
+                ).fetchone()
+                if other_customer:
+                    return {"updated": False, "message": "Mobile number belongs to another customer ID."}
 
             menu_item = connection.execute(
                 "SELECT id, name, size, price_rupees FROM live_menu WHERE id = ?",
@@ -150,6 +166,20 @@ def update_cart_in_db(
                               "line_total_paise": unit_paise * count})
                 subtotal += unit_paise * count
             items.sort(key=lambda item: item["item_id"])
+            if customer is None:
+                connection.execute(
+                    """INSERT INTO customers
+                       (id, mobile_e164, customer_name, city, state, postal_code)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (context.customer_id, context.mobile_e164, name,
+                     address.city, address.state, address.postal_code),
+                )
+            elif not (customer["customer_name"] or "").strip():
+                connection.execute(
+                    """UPDATE customers SET customer_name = ?, updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ? AND mobile_e164 = ?""",
+                    (name, context.customer_id, context.mobile_e164),
+                )
             order_id = draft["id"] if draft else str(uuid4())
             values = (
                 context.mobile_e164, name, address.line1, address.line2, address.landmark,
@@ -177,6 +207,10 @@ def update_cart_in_db(
             return {"updated": True, "order_id": order_id, "items": items,
                     "subtotal_paise": subtotal, "total_paise": subtotal,
                     "order_status": "pending_payment"}
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+            raise
+        return {"updated": False, "message": f"Could not update cart: {exc}"}
     except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
         return {"updated": False, "message": f"Could not update cart: {exc}"}
 
@@ -185,10 +219,11 @@ def update_cart_in_db(
 def update_cart(
     item_id: str,
     quantity: int = Field(ge=0, le=20),
+    customer_name: str = "",
     runtime: ToolRuntime[CustomerContext] = None,
 ) -> dict:
-    """Set the quantity of a live-menu item; zero removes it from the cart draft."""
-    result = update_cart_in_db(runtime.context, item_id, quantity)
+    """Set a live-menu item's quantity; supply the customer's name on a first order."""
+    result = update_cart_in_db(runtime.context, item_id, quantity, customer_name=customer_name)
     if result["updated"] and runtime.store is not None:
         runtime.store.put(("customer_cart", runtime.context.customer_id), "current", result)
     return result
